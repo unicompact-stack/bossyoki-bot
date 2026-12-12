@@ -168,6 +168,17 @@ def init_db():
         created_at TIMESTAMP DEFAULT NOW(),
         completed_at TIMESTAMP
     )''')
+    # Очередь внешних задач (исполнитель — Лира на ПК): отдельно от mimo_tasks/GitHub
+    cur.execute('''CREATE TABLE IF NOT EXISTS ext_tasks (
+        id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        user_id BIGINT NOT NULL,
+        text TEXT NOT NULL,
+        status TEXT DEFAULT 'pending',
+        result TEXT DEFAULT '',
+        reported BOOLEAN DEFAULT FALSE,
+        created_at TIMESTAMP DEFAULT NOW(),
+        done_at TIMESTAMP
+    )''')
     # Таблица заказов КФХ Кенеш (создаётся на сайте) — гарантируем колонку для отслеживания уведомлений
     cur.execute('ALTER TABLE kenesh_orders ADD COLUMN IF NOT EXISTS notified BOOLEAN DEFAULT FALSE')
     conn.commit()
@@ -377,6 +388,88 @@ def handle_mimo(text, user_id):
         return f'📊 В очереди: {pending} задач(а)'
 
     return None
+
+
+# === Ext Tasks (задачи для Лиры — через Supabase) ===
+
+def add_ext_task(user_id, text):
+    """Кладёт задачу в очередь Лиры (ext_tasks)."""
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(
+        'INSERT INTO ext_tasks (user_id, text) VALUES (%s, %s) RETURNING id',
+        (user_id, text),
+    )
+    task_id = cur.fetchone()[0]
+    conn.commit()
+    conn.close()
+    return task_id
+
+def get_ext_queue(user_id):
+    """Последние задачи пользователя в очереди Лиры."""
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(
+        'SELECT id, text, status, result FROM ext_tasks WHERE user_id = %s ORDER BY id DESC LIMIT 10',
+        (user_id,),
+    )
+    rows = cur.fetchall()
+    conn.close()
+    return rows
+
+def handle_ext(text, user_id):
+    """Команды очереди Лиры: «задача: …» / «task: …» / «очередь»."""
+    t = text.lower().strip()
+    if t.startswith('задача:') or t.startswith('задача ') or t.startswith('task:') or t.startswith('task '):
+        # Отрезаем префикс «задача:» / «task:» (двоеточие и пробелы необязательны)
+        task_text = text.split(':', 1)[1].strip() if ':' in text else text.split(' ', 1)[1].strip()
+        if not task_text:
+            return 'Укажи текст задачи.\nПример: задача: напиши пост про кофейню'
+        task_id = add_ext_task(user_id, task_text)
+        return f'✅ Принял задачу #{task_id}\n«{task_text}»\n\nСтатус: в очереди'
+    if t in ['очередь', 'очередь задач', 'ext задачи']:
+        rows = get_ext_queue(user_id)
+        if not rows:
+            return 'Очередь пуста.'
+        icons = {'pending': '⏳', 'done': '✅', 'error': '❌'}
+        lines = ['🤖 Очередь задач (Лира):\n']
+        for rid, rtext, rstatus, _rresult in rows:
+            lines.append(f'#{rid} {icons.get(rstatus, "❓")} {rtext[:60]}')
+        return '\n'.join(lines)
+    return None
+
+def poll_ext_tasks():
+    """Фоновый поток: done → отчёт в VK → reported=true только после успешной отправки
+    (паттерн check_daily_report: сбой отправки = повтор через минуту, не потеря)."""
+    while True:
+        try:
+            heartbeat('ext_tasks')
+            conn = get_db()
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT id, user_id, status, result FROM ext_tasks "
+                "WHERE reported = FALSE AND status IN ('done', 'error')"
+            )
+            rows = cur.fetchall()
+            conn.close()
+            for tid, user_id, status, result in rows:
+                body = (result or '').strip() or ('Задача завершена без текста отчёта.')
+                if status == 'error':
+                    body = f'❌ Задача #{tid} завершилась с ошибкой:\n{body}'
+                else:
+                    body = f'✅ Задача #{tid} выполнена:\n{body}'
+                if send_vk_message(user_id, body):
+                    conn = get_db()
+                    cur = conn.cursor()
+                    cur.execute('UPDATE ext_tasks SET reported = TRUE WHERE id = %s', (tid,))
+                    conn.commit()
+                    conn.close()
+                    log.info(f'📤 Отчёт по задаче #{tid} отправлен в VK')
+                else:
+                    log.warning(f'⚠️ Отчёт по задаче #{tid} не доставлен — повтор через минуту')
+        except Exception as e:
+            log.error(f'Ext tasks poll error: {e}')
+        time.sleep(60)
 
 
 # === Задачи ===
@@ -1201,72 +1294,61 @@ def check_daily_report():
 
 
 def send_morning_report(user_id):
-    """Утренний отчёт: что сегодня делаем"""
-    stats = get_stats(user_id)
-    tasks = get_tasks(user_id)
-    today_str = get_moscow_now().strftime('%Y-%m-%d')
-    today_tasks = [t for t in tasks if t.get('deadline') == today_str]
-    overdue = [t for t in tasks if t.get('deadline') and t['deadline'] < today_str]
+    """Утренний отчёт (9:00–12:00): очередь задач Лиры (ext_tasks).
+    Очередь пуста → молчим: False = «не отправлен», check_daily_report повторит
+    в течение окна — так задача, появившаяся в 10:00, тоже попадёт в отчёт."""
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT id, text FROM ext_tasks WHERE status = 'pending' ORDER BY id LIMIT 5")
+    rows = cur.fetchall()
+    cur.execute("SELECT count(*) FROM ext_tasks WHERE status = 'pending'")
+    total = cur.fetchone()[0]
+    conn.close()
 
-    lines = ['☀️ Доброе утро! План на сегодня:']
+    if not rows:
+        log.info('☀️ Утренний отчёт: очередь пуста — молчим')
+        return False
 
-    if today_tasks:
-        lines.append(f'📋 Дел: {len(today_tasks)}')
-        for t in today_tasks:
-            time_str = f" в {t['time']}" if t.get('time') else ''
-            lines.append(f'  • {t["title"]}{time_str}')
-    else:
-        lines.append('📋 Задач нет — добавь что-нибудь!')
+    lines = [f'☀️ Доброе утро! В очереди задач: {total}', '']
+    for rid, rtext in rows:
+        lines.append(f'  • #{rid} {rtext[:70]}')
+    if total > len(rows):
+        lines.append(f'  …и ещё {total - len(rows)}')
+    lines.append('\n🤖 Исполнитель возьмётся, когда ПК будет включён.')
 
-    if overdue:
-        lines.append(f'\n⚠️ Просрочено: {len(overdue)}')
-        for t in overdue[:3]:
-            lines.append(f'  • {t["title"]} ({t["deadline"]})')
-
-    lines.append(f'\n📊 Всего: {stats["done"]}✅ / {stats["active"]}⏳')
-    lines.append('\n💪 Давай, ты сможешь!')
-
-    msg = '\n'.join(lines)
-    ok = send_vk_message(user_id, msg)
+    ok = send_vk_message(user_id, '\n'.join(lines))
     log.info(f'☀️ Утренний отчёт: {"отправлен" if ok else "НЕ отправлен"}')
     return ok
 
 
 def send_evening_report(user_id):
-    """Вечерний отчёт: итоги дня"""
-    stats = get_stats(user_id)
-    today_str = get_moscow_now().strftime('%Y-%m-%d')
-    tasks = get_tasks(user_id)
-    today_tasks = [t for t in tasks if t.get('deadline') == today_str]
-    done_today = [t for t in today_tasks if t['status'] == 'done']
-    pending_today = [t for t in today_tasks if t['status'] == 'active']
+    """Вечерний отчёт (21:00–24:00): задачи, выполненные сегодня по московскому
+    времени. Сегодня ничего не выполнилось → молчим (False = повтор в окне)."""
+    # Начало московских суток в UTC (naive) — done_at хранится как UTC
+    day_start = (get_moscow_now().replace(hour=0, minute=0, second=0, microsecond=0)
+                 .astimezone(pytz.UTC).replace(tzinfo=None))
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT id, text, result FROM ext_tasks "
+        "WHERE status = 'done' AND done_at >= %s ORDER BY done_at",
+        (day_start,),
+    )
+    rows = cur.fetchall()
+    conn.close()
 
-    lines = ['🌙 Итоги дня:']
+    if not rows:
+        log.info('🌙 Вечерний отчёт: сегодня нечего отчитывать — молчим')
+        return False
 
-    if done_today:
-        lines.append(f'✅ Выполнено: {len(done_today)}')
-        for t in done_today:
-            lines.append(f'  • {t["title"]}')
-    else:
-        lines.append('✅ Сегодня ничего не выполнено')
+    lines = [f'🌙 Итоги дня — выполнено задач: {len(rows)}', '']
+    for rid, rtext, rresult in rows:
+        lines.append(f'  ✅ #{rid} {rtext[:70]}')
+        first = (rresult or '').strip().split('\n')[0][:100]
+        if first:
+            lines.append(f'     {first}')
 
-    if pending_today:
-        lines.append(f'\n⏳ Осталось: {len(pending_today)}')
-        for t in pending_today[:3]:
-            time_str = f" в {t['time']}" if t.get('time') else ''
-            lines.append(f'  • {t["title"]}{time_str}')
-
-    lines.append(f'\n📊 Всего: {stats["done"]}✅ / {stats["active"]}⏳')
-
-    if len(done_today) >= 3:
-        lines.append('\n🔥 Ты молодец, отличный день!')
-    elif len(done_today) > 0:
-        lines.append('\n👍 Неплохо, завтра ещё больше!')
-    else:
-        lines.append('\n💪 Завтра обязательно получится!')
-
-    msg = '\n'.join(lines)
-    ok = send_vk_message(user_id, msg)
+    ok = send_vk_message(user_id, '\n'.join(lines))
     log.info(f'🌙 Вечерний отчёт: {"отправлен" if ok else "НЕ отправлен"}')
     return ok
 
@@ -1364,6 +1446,13 @@ def build_reply(text, user_id):
         reply = handle_mimo(text, user_id)
     elif t.startswith('мимо ') or t.startswith('mimo '):
         reply = handle_mimo(text, user_id)
+
+    # Очередь Лиры: «задача: …» / «task: …» / «очередь» — строго до ask_ai,
+    # иначе AI поболтает вместо постановки задачи
+    if not reply and (t.startswith('задача:') or t.startswith('задача ')
+                      or t.startswith('task:') or t.startswith('task ')
+                      or t in ['очередь', 'очередь задач', 'ext задачи']):
+        reply = handle_ext(text, user_id)
 
     # «Живой» AI: понимает естественный язык, сам создаёт задачи,
     # отмечает выполненные, удаляет, напоминает
@@ -1972,6 +2061,8 @@ def main():
     threading.Thread(target=periodic_sync, daemon=True).start()
     threading.Thread(target=check_daily_report, daemon=True).start()
     threading.Thread(target=check_dairy_orders, daemon=True).start()
+    threading.Thread(target=poll_ext_tasks, daemon=True).start()
+    log.info('🤖 Очередь задач (ext_tasks) — опрос запущен')
     log.info('🧀 Проверка заказов КФХ Кенеш запущена')
 
     # Watchdog: если какой-то поток завис > 15 минут — рестарт процесса
