@@ -922,6 +922,35 @@ def get_tasks_context(user_id):
         lines.append(f"#{t['id']} {p} {t['title']}{d}{tm}")
     return '\n'.join(lines)
 
+def test_ai_providers():
+    """Проверка провайдеров с самого Render: статусы/ошибки, без ключей."""
+    checks = []
+    if OPENROUTER_API_KEY:
+        checks.append(('OpenRouter', 'https://openrouter.ai/api/v1/chat/completions',
+                       OPENROUTER_API_KEY, 'openai/gpt-4o-mini', 20))
+    if GROQ_API_KEY:
+        checks.append(('Groq', 'https://api.groq.com/openai/v1/chat/completions',
+                       GROQ_API_KEY, 'llama-3.1-8b-instant', 20))
+    if GITHUB_KEY:
+        checks.append(('GitHub Models', 'https://models.inference.ai.azure.com/chat/completions',
+                       GITHUB_KEY, 'gpt-4o-mini', 15))
+
+    result = {}
+    for name, url, key, model, timeout in checks:
+        try:
+            r = requests.post(
+                url,
+                headers={'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'},
+                json={'model': model, 'messages': [{'role': 'user', 'content': 'ping'}],
+                      'max_tokens': 5},
+                timeout=timeout
+            )
+            result[name] = {'status': r.status_code, 'body': r.text[:160]}
+        except Exception as e:
+            result[name] = {'error': str(e)[:200]}
+    return result
+
+
 def ask_ai(text, user_id):
     if not GITHUB_KEY and not GROQ_API_KEY and not OPENROUTER_API_KEY:
         return None
@@ -948,69 +977,51 @@ def ask_ai(text, user_id):
         # Обязательно передаём текущее сообщение пользователя!
         messages.append({'role': 'user', 'content': text})
 
-        # Основной провайдер — OpenRouter (рабочий, ключ проверен)
+        # Провайдеры перебираем по очереди: если OpenRouter заблокирован или
+        # вернул ошибку, пробуем Groq, затем GitHub Models. Раньше при ошибке
+        # OpenRouter сразу возвращался None, и бот отвечал «Не понял».
+        providers = []
         if OPENROUTER_API_KEY:
-            r = requests.post(
-                'https://openrouter.ai/api/v1/chat/completions',
-                headers={
-                    'Authorization': f'Bearer {OPENROUTER_API_KEY}',
+            providers.append(('OpenRouter', 'https://openrouter.ai/api/v1/chat/completions',
+                              OPENROUTER_API_KEY, 'openai/gpt-4o-mini', 20))
+        if GROQ_API_KEY:
+            providers.append(('Groq', 'https://api.groq.com/openai/v1/chat/completions',
+                              GROQ_API_KEY, 'llama-3.1-8b-instant', 20))
+        if GITHUB_KEY:
+            providers.append(('GitHub Models', 'https://models.inference.ai.azure.com/chat/completions',
+                              GITHUB_KEY, 'gpt-4o-mini', 15))
+
+        reply = None
+        for name, url, key, model, timeout in providers:
+            try:
+                headers = {
+                    'Authorization': f'Bearer {key}',
                     'Content-Type': 'application/json'
-                },
-                json={
-                    'model': 'openai/gpt-4o-mini',
-                    'messages': messages,
-                    'max_tokens': 900,
-                    'temperature': 0.7
-                },
-                timeout=20
-            )
-            data = r.json()
-            if r.status_code != 200 or 'choices' not in data:
-                log.error(f'GROQ AI error: {r.status_code} — {str(data)[:300]}')
-                return None
-            reply = data['choices'][0]['message']['content']
-        elif GROQ_API_KEY:
-            # Запасной вариант — Groq
-            r = requests.post(
-                'https://api.groq.com/openai/v1/chat/completions',
-                headers={
-                    'Authorization': f'Bearer {GROQ_API_KEY}',
-                    'Content-Type': 'application/json'
-                },
-                json={
-                    'model': 'llama-3.1-8b-instant',
-                    'messages': messages,
-                    'max_tokens': 900,
-                    'temperature': 0.7
-                },
-                timeout=20
-            )
-            data = r.json()
-            if r.status_code != 200 or 'choices' not in data:
-                log.error(f'GROQ AI error: {r.status_code} — {str(data)[:300]}')
-                return None
-            reply = data['choices'][0]['message']['content']
-        else:
-            # Третий запасной вариант — GitHub Models (может быть недоступен)
-            r = requests.post(
-                'https://models.inference.ai.azure.com/chat/completions',
-                headers={
-                    'Authorization': f'Bearer {GITHUB_KEY}',
-                    'Content-Type': 'application/json'
-                },
-                json={
-                    'model': 'gpt-4o-mini',
-                    'messages': messages,
-                    'max_tokens': 900,
-                    'temperature': 0.7
-                },
-                timeout=15
-            )
-            data = r.json()
-            if r.status_code != 200 or 'choices' not in data:
-                log.error(f'GitHub AI error: {r.status_code} — {str(data)[:300]}')
-                return None
-            reply = data['choices'][0]['message']['content']
+                }
+                if name == 'OpenRouter':
+                    headers['HTTP-Referer'] = 'https://bossyoki-bot.onrender.com'
+                    headers['X-Title'] = 'BossYoki'
+                r = requests.post(
+                    url,
+                    headers=headers,
+                    json={
+                        'model': model,
+                        'messages': messages,
+                        'max_tokens': 900,
+                        'temperature': 0.7
+                    },
+                    timeout=timeout
+                )
+                data = r.json()
+                if r.status_code == 200 and 'choices' in data:
+                    reply = data['choices'][0]['message']['content']
+                    break
+                log.error(f'AI {name} error: {r.status_code} — {str(data)[:200]}')
+            except Exception as e:
+                log.error(f'AI {name} exception: {e}')
+
+        if not reply:
+            return None
 
         # Парсим команды AI
         parse_ai_actions(reply, user_id)
@@ -1697,6 +1708,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     'reports_sent_today': _load_sent_reports(),
                     'server_time': datetime.datetime.now().isoformat(),
                 }
+                # /diag?ai=1 — проверить провайдеров с самого Render
+                if 'ai=1' in self.path:
+                    diag['ai'] = test_ai_providers()
                 self.wfile.write(json.dumps(diag, ensure_ascii=False).encode('utf-8'))
             elif path == '/api/data':
                 self.send_response(200)
