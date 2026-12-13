@@ -179,9 +179,32 @@ def init_db():
         created_at TIMESTAMP DEFAULT NOW(),
         done_at TIMESTAMP
     )''')
-    # Таблица заказов КФХ Кенеш (создаётся на сайте) — гарантируем колонку для отслеживания уведомлений
-    cur.execute('ALTER TABLE kenesh_orders ADD COLUMN IF NOT EXISTS notified BOOLEAN DEFAULT FALSE')
     conn.commit()
+    # started_at — чтобы отличать живую задачу от зависшей (ПК выключили посреди работы).
+    try:
+        cur.execute('ALTER TABLE ext_tasks ADD COLUMN IF NOT EXISTS started_at TIMESTAMP')
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        log.warning(f'ext_tasks: колонка started_at не добавлена ({e})')
+    # Сердцебиение моста на ПК — бот по свежести last_seen понимает, включён ли ПК.
+    try:
+        cur.execute('''CREATE TABLE IF NOT EXISTS bridge_heartbeat (
+            id INT PRIMARY KEY DEFAULT 1,
+            last_seen TIMESTAMP DEFAULT NOW()
+        )''')
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        log.warning(f'bridge_heartbeat: таблица не создана ({e})')
+    # Таблица заказов КФХ Кенеш создаётся на сайте — колонку добавляем отдельно,
+    # чтобы её отсутствие не валило старт бота. Сбой откатываем отдельно.
+    try:
+        cur.execute('ALTER TABLE kenesh_orders ADD COLUMN IF NOT EXISTS notified BOOLEAN DEFAULT FALSE')
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        log.warning(f'kenesh_orders: колонка notified не добавлена ({e}) — проверка заказов отключена до появления таблицы')
     conn.close()
 
 
@@ -390,7 +413,30 @@ def handle_mimo(text, user_id):
     return None
 
 
-# === Ext Tasks (задачи для Лиры — через Supabase) ===
+# === Ext Tasks (задачи для Qwen на ПК — через Supabase) ===
+
+def get_bridge_last_seen():
+    """Когда мост на ПК последний раз писал heartbeat (UTC) или None."""
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute('SELECT last_seen FROM bridge_heartbeat WHERE id = 1')
+        row = cur.fetchone()
+        conn.close()
+        return row[0] if row else None
+    except Exception as e:
+        log.warning(f'bridge_heartbeat read error: {e}')
+        return None
+
+def is_bridge_online(minutes=15):
+    """ПК онлайн, если heartbeat был не позже N минут назад."""
+    last_seen = get_bridge_last_seen()
+    if not last_seen:
+        return False
+    now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+    if last_seen.tzinfo is not None:
+        last_seen = last_seen.astimezone(timezone.utc).replace(tzinfo=None)
+    return (now_utc - last_seen).total_seconds() < minutes * 60
 
 def add_ext_task(user_id, text):
     """Кладёт задачу в очередь Лиры (ext_tasks)."""
@@ -418,7 +464,7 @@ def get_ext_queue(user_id):
     return rows
 
 def handle_ext(text, user_id):
-    """Команды очереди Лиры: «задача: …» / «task: …» / «очередь»."""
+    """Команды очереди Qwen: «задача: …» / «task: …» / «очередь» / «пк»."""
     t = text.lower().strip()
     if t.startswith('задача:') or t.startswith('задача ') or t.startswith('task:') or t.startswith('task '):
         # Отрезаем префикс «задача:» / «task:» (двоеточие и пробелы необязательны)
@@ -426,16 +472,39 @@ def handle_ext(text, user_id):
         if not task_text:
             return 'Укажи текст задачи.\nПример: задача: напиши пост про кофейню'
         task_id = add_ext_task(user_id, task_text)
-        return f'✅ Принял задачу #{task_id}\n«{task_text}»\n\nСтатус: в очереди'
+        if not is_bridge_online():
+            return (
+                f'⚠️ Компьютер выключен — задача #{task_id} сохранена и выполнится, '
+                f'когда включишь ПК.\n«{task_text}»\n\n'
+                'Пока могу ответить простым AI — напиши вопрос без «задача:».'
+            )
+        return f'✅ Принял задачу #{task_id}\n«{task_text}»\n\nСтатус: в очереди. Компьютер на связи.'
     if t in ['очередь', 'очередь задач', 'ext задачи']:
         rows = get_ext_queue(user_id)
         if not rows:
             return 'Очередь пуста.'
-        icons = {'pending': '⏳', 'done': '✅', 'error': '❌'}
-        lines = ['🤖 Очередь задач (Лира):\n']
+        icons = {'pending': '⏳', 'running': '⚙️', 'done': '✅', 'error': '❌'}
+        lines = ['🤖 Очередь задач (Qwen):\n']
         for rid, rtext, rstatus, _rresult in rows:
             lines.append(f'#{rid} {icons.get(rstatus, "❓")} {rtext[:60]}')
         return '\n'.join(lines)
+    if t in ['пк', 'пк статус', 'компьютер', 'bridge']:
+        last_seen = get_bridge_last_seen()
+        now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+        if last_seen is not None and last_seen.tzinfo is not None:
+            last_seen = last_seen.astimezone(timezone.utc).replace(tzinfo=None)
+        if last_seen and (now_utc - last_seen).total_seconds() < 15 * 60:
+            ago = int((now_utc - last_seen).total_seconds() // 60)
+            return f'🟢 Компьютер на связи (heartbeat {ago} мин назад).'
+        if last_seen:
+            ago = int((now_utc - last_seen).total_seconds() // 60)
+            hours = ago // 60
+            return (
+                f'🔴 Компьютер не на связи. Последний heartbeat: '
+                f'{last_seen.strftime("%d.%m %H:%M")} UTC ({ago} мин назад).'
+                + (f' Это ~{hours} ч — мост не запущен.' if hours >= 1 else '')
+            )
+        return '🔴 Компьютер не на связи — мост ни разу не запускался.'
     return None
 
 def poll_ext_tasks():
@@ -1162,6 +1231,10 @@ def handle_help():
         '• мимо статус — сколько в очереди\n'
         '• мимо очистить — удалить завершённые\n'
         '• мимо вкл / выкл — включить/выключить\n\n'
+        'СЛОЖНЫЕ ЗАДАЧИ (через ПК + Qwen):\n'
+        '• задача: [текст] — глубокий анализ с поиском в вебе (10–20 мин)\n'
+        '• очередь — что в работе / готово / ошибки\n'
+        '• пк — включён ли компьютер (по heartbeat)\n\n'
         'AI:\n'
         '• Любой вопрос — ответ от AI\n'
         '• Помощь — этот список'
@@ -1355,9 +1428,11 @@ def send_evening_report(user_id):
 
 # === Уведомления о заказах КФХ Кенеш ===
 
+_kenesh_missing_logged = False
+
 def check_dairy_orders():
     """Проверяет новые заказы КФХ Кенеш в Supabase и шлёт уведомления в VK"""
-    global LAST_DAIRY_CHECK, DAIRY_ORDERS_PROCESSED
+    global LAST_DAIRY_CHECK, DAIRY_ORDERS_PROCESSED, _kenesh_missing_logged
     while True:
         conn = None
         try:
@@ -1415,7 +1490,14 @@ def check_dairy_orders():
                 DAIRY_ORDERS_PROCESSED += 1
                 log.info(f'✅ Уведомление о заказе #{order["id"]} отправлено')
         except Exception as e:
-            log.error(f'Dairy orders check error: {e}')
+            # Таблицы kenesh_orders может не быть, пока сайт не создан.
+            # Не спамим каждые 30 секунд — сообщаем один раз.
+            if 'kenesh_orders' in str(e):
+                if not _kenesh_missing_logged:
+                    log.info('🧀 Таблица kenesh_orders отсутствует — проверка заказов приостановлена')
+                    _kenesh_missing_logged = True
+            else:
+                log.error(f'Dairy orders check error: {e}')
         finally:
             if conn:
                 conn.close()
@@ -1451,7 +1533,8 @@ def build_reply(text, user_id):
     # иначе AI поболтает вместо постановки задачи
     if not reply and (t.startswith('задача:') or t.startswith('задача ')
                       or t.startswith('task:') or t.startswith('task ')
-                      or t in ['очередь', 'очередь задач', 'ext задачи']):
+                      or t in ['очередь', 'очередь задач', 'ext задачи',
+                               'пк', 'пк статус', 'компьютер', 'bridge']):
         reply = handle_ext(text, user_id)
 
     # «Живой» AI: понимает естественный язык, сам создаёт задачи,
