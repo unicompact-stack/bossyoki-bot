@@ -923,7 +923,12 @@ def get_tasks_context(user_id):
     return '\n'.join(lines)
 
 def test_ai_providers():
-    """Проверка провайдеров с самого Render: статусы/ошибки, без ключей."""
+    """Проверка провайдеров с самого Render: статусы/ошибки, без ключей.
+
+    key_sha8 — отпечаток ключа: по нему видно, какой именно ключ видит Render,
+    не раскрывая значение.
+    """
+    import hashlib
     checks = []
     if OPENROUTER_API_KEY:
         checks.append(('OpenRouter', 'https://openrouter.ai/api/v1/chat/completions',
@@ -945,7 +950,12 @@ def test_ai_providers():
                       'max_tokens': 5},
                 timeout=timeout
             )
-            result[name] = {'status': r.status_code, 'body': r.text[:160]}
+            result[name] = {
+                'status': r.status_code,
+                'body': r.text[:160],
+                'key_len': len(key),
+                'key_sha8': hashlib.sha256(key.encode()).hexdigest()[:8],
+            }
         except Exception as e:
             result[name] = {'error': str(e)[:200]}
     return result
