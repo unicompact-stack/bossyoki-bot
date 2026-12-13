@@ -959,7 +959,7 @@ def ask_ai(text, user_id):
                 json={
                     'model': 'openai/gpt-4o-mini',
                     'messages': messages,
-                    'max_tokens': 500,
+                    'max_tokens': 900,
                     'temperature': 0.7
                 },
                 timeout=20
@@ -980,7 +980,7 @@ def ask_ai(text, user_id):
                 json={
                     'model': 'llama-3.1-8b-instant',
                     'messages': messages,
-                    'max_tokens': 500,
+                    'max_tokens': 900,
                     'temperature': 0.7
                 },
                 timeout=20
@@ -1001,7 +1001,7 @@ def ask_ai(text, user_id):
                 json={
                     'model': 'gpt-4o-mini',
                     'messages': messages,
-                    'max_tokens': 500,
+                    'max_tokens': 900,
                     'temperature': 0.7
                 },
                 timeout=15
