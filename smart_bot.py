@@ -48,6 +48,9 @@ GROUP_ID = int(os.getenv('VK_GROUP_ID', '73303964'))
 GITHUB_KEY = os.getenv('GITHUB_TOKEN', os.getenv('GROQ_API_KEY'))
 GROQ_API_KEY = os.getenv('GROQ_API_KEY')
 OPENROUTER_API_KEY = os.getenv('OPENROUTER_API_KEY')
+DAHL_API_KEY = os.getenv('DAHL_API_KEY')
+DAHL_URL = os.getenv('DAHL_URL', 'https://inference.dahl.global/v1/chat/completions')
+DAHL_MODEL = os.getenv('DAHL_MODEL', 'zai-org/GLM-5.3-Flash')
 VK_USER_ID = int(os.getenv('VK_USER_ID', '114439622'))
 SUPABASE_URL = os.getenv('SUPABASE_URL')
 SUPABASE_KEY = os.getenv('SUPABASE_KEY')
@@ -930,6 +933,8 @@ def test_ai_providers():
     """
     import hashlib
     checks = []
+    if DAHL_API_KEY:
+        checks.append(('Dahl', DAHL_URL, DAHL_API_KEY, DAHL_MODEL, 90))
     if OPENROUTER_API_KEY:
         checks.append(('OpenRouter', 'https://openrouter.ai/api/v1/chat/completions',
                        OPENROUTER_API_KEY, 'openai/gpt-4o-mini', 20))
@@ -991,6 +996,9 @@ def ask_ai(text, user_id):
         # вернул ошибку, пробуем Groq, затем GitHub Models. Раньше при ошибке
         # OpenRouter сразу возвращался None, и бот отвечал «Не понял».
         providers = []
+        if DAHL_API_KEY:
+            # Dahl: бесплатные модели, при 429 (model_concurrency) — повтор.
+            providers.append(('Dahl', DAHL_URL, DAHL_API_KEY, DAHL_MODEL, 90))
         if OPENROUTER_API_KEY:
             providers.append(('OpenRouter', 'https://openrouter.ai/api/v1/chat/completions',
                               OPENROUTER_API_KEY, 'openai/gpt-4o-mini', 20))
@@ -1011,21 +1019,36 @@ def ask_ai(text, user_id):
                 if name == 'OpenRouter':
                     headers['HTTP-Referer'] = 'https://bossyoki-bot.onrender.com'
                     headers['X-Title'] = 'BossYoki'
-                r = requests.post(
-                    url,
-                    headers=headers,
-                    json={
-                        'model': model,
-                        'messages': messages,
-                        'max_tokens': 900,
-                        'temperature': 0.7
-                    },
-                    timeout=timeout
-                )
+                payload = {
+                    'model': model,
+                    'messages': messages,
+                    'max_tokens': 1500 if name == 'Dahl' else 900,
+                    'temperature': 0.7
+                }
+                r = requests.post(url, headers=headers, json=payload, timeout=timeout)
+
+                # Dahl на бесплатном тарифе иногда отвечает 429 model_concurrency.
+                # Делаем до 3 попыток с паузой из Retry-After.
+                if name == 'Dahl':
+                    for _ in range(2):
+                        if r.status_code != 429:
+                            break
+                        retry_after = 10
+                        try:
+                            retry_after = min(int(r.headers.get('Retry-After', '10') or 10), 20)
+                        except (TypeError, ValueError):
+                            pass
+                        log.warning(f'AI Dahl 429 — повтор через {retry_after} с')
+                        time.sleep(retry_after)
+                        r = requests.post(url, headers=headers, json=payload, timeout=timeout)
+
                 data = r.json()
                 if r.status_code == 200 and 'choices' in data:
                     reply = data['choices'][0]['message']['content']
-                    break
+                    if reply:
+                        break
+                    log.error(f'AI {name}: пустой content (модель ушла в reasoning)')
+                    continue
                 log.error(f'AI {name} error: {r.status_code} — {str(data)[:200]}')
             except Exception as e:
                 log.error(f'AI {name} exception: {e}')
