@@ -90,7 +90,7 @@ logging.basicConfig(
 )
 log = logging.getLogger('smart_bot')
 
-VERSION = '2.3.1'
+VERSION = '2.4.0'
 BUILD_TIME = '08.11.2026 21:00'
 
 
@@ -179,6 +179,7 @@ def init_db():
         status TEXT DEFAULT 'pending',
         result TEXT DEFAULT '',
         reported BOOLEAN DEFAULT FALSE,
+        mode TEXT DEFAULT 'research',
         created_at TIMESTAMP DEFAULT NOW(),
         done_at TIMESTAMP
     )''')
@@ -190,6 +191,13 @@ def init_db():
     except Exception as e:
         conn.rollback()
         log.warning(f'ext_tasks: колонка started_at не добавлена ({e})')
+    # mode — 'chat' (обычный ответ Qwen) или 'research' (глубокое исследование).
+    try:
+        cur.execute("ALTER TABLE ext_tasks ADD COLUMN IF NOT EXISTS mode TEXT DEFAULT 'research'")
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        log.warning(f'ext_tasks: колонка mode не добавлена ({e})')
     # Сердцебиение моста на ПК — бот по свежести last_seen понимает, включён ли ПК.
     try:
         cur.execute('''CREATE TABLE IF NOT EXISTS bridge_heartbeat (
@@ -441,13 +449,13 @@ def is_bridge_online(minutes=15):
         last_seen = last_seen.astimezone(timezone.utc).replace(tzinfo=None)
     return (now_utc - last_seen).total_seconds() < minutes * 60
 
-def add_ext_task(user_id, text):
+def add_ext_task(user_id, text, mode='research'):
     """Кладёт задачу в очередь Лиры (ext_tasks)."""
     conn = get_db()
     cur = conn.cursor()
     cur.execute(
-        'INSERT INTO ext_tasks (user_id, text) VALUES (%s, %s) RETURNING id',
-        (user_id, text),
+        'INSERT INTO ext_tasks (user_id, text, mode) VALUES (%s, %s, %s) RETURNING id',
+        (user_id, text, mode),
     )
     task_id = cur.fetchone()[0]
     conn.commit()
@@ -467,21 +475,27 @@ def get_ext_queue(user_id):
     return rows
 
 def handle_ext(text, user_id):
-    """Команды очереди Qwen: «задача: …» / «task: …» / «очередь» / «пк»."""
+    """Команды очереди Qwen: «задача: …» (чат) / «анализ: …» (research) / «очередь» / «пк»."""
     t = text.lower().strip()
-    if t.startswith('задача:') or t.startswith('задача ') or t.startswith('task:') or t.startswith('task '):
-        # Отрезаем префикс «задача:» / «task:» (двоеточие и пробелы необязательны)
+    is_analysis = t.startswith(('анализ:', 'анализ ', 'analysis:', 'analysis '))
+    is_chat = t.startswith(('задача:', 'задача ', 'task:', 'task '))
+    if is_analysis or is_chat:
+        # Отрезаем префикс (двоеточие и пробелы необязательны)
         task_text = text.split(':', 1)[1].strip() if ':' in text else text.split(' ', 1)[1].strip()
         if not task_text:
-            return 'Укажи текст задачи.\nПример: задача: напиши пост про кофейню'
-        task_id = add_ext_task(user_id, task_text)
+            return ('Укажи текст задачи.\n'
+                    'Пример: задача: напиши пост про кофейню\n'
+                    'Пример: анализ: сравни рынок кофеен Москвы')
+        mode = 'research' if is_analysis else 'chat'
+        task_id = add_ext_task(user_id, task_text, mode)
+        kind = 'глубокое исследование' if mode == 'research' else 'обычный чат Qwen'
         if not is_bridge_online():
             return (
-                f'⚠️ Компьютер выключен — задача #{task_id} сохранена и выполнится, '
+                f'⚠️ Компьютер выключен — задача #{task_id} ({kind}) сохранена и выполнится, '
                 f'когда включишь ПК.\n«{task_text}»\n\n'
                 'Пока могу ответить простым AI — напиши вопрос без «задача:».'
             )
-        return f'✅ Принял задачу #{task_id}\n«{task_text}»\n\nСтатус: в очереди. Компьютер на связи.'
+        return f'✅ Принял задачу #{task_id} — {kind}\n«{task_text}»\n\nСтатус: в очереди. Компьютер на связи.'
     if t in ['очередь', 'очередь задач', 'ext задачи']:
         rows = get_ext_queue(user_id)
         if not rows:
@@ -1275,8 +1289,9 @@ def handle_help():
         '• мимо статус — сколько в очереди\n'
         '• мимо очистить — удалить завершённые\n'
         '• мимо вкл / выкл — включить/выключить\n\n'
-        'СЛОЖНЫЕ ЗАДАЧИ (через ПК + Qwen):\n'
-        '• задача: [текст] — глубокий анализ с поиском в вебе (10–20 мин)\n'
+        'ЗАДАЧИ НА ПК (через Qwen):\n'
+        '• задача: [текст] — обычный чат Qwen (быстрый ответ, без веб-поиска)\n'
+        '• анализ: [текст] — глубокое исследование с поиском в вебе (10–20 мин)\n'
         '• очередь — что в работе / готово / ошибки\n'
         '• пк — включён ли компьютер (по heartbeat)\n\n'
         'AI:\n'
